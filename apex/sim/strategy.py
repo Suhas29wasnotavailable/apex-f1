@@ -114,6 +114,11 @@ class CarView:
         return (self.lap - 1) / (self.total_laps - 1) if self.total_laps > 1 else 0.0
 
     @property
+    def has_run_two_compounds(self) -> bool:
+        """Whether the two-compound regulation is already satisfied."""
+        return len(self.compounds_used) >= 2  # noqa: PLR2004 -- the regulation's own number
+
+    @property
     def is_leader(self) -> bool:
         return self.position == 1
 

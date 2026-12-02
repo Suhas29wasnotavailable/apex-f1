@@ -477,3 +477,64 @@ data holds. And the panel makes the project's own scope visible rather than hidi
   which is exactly what it claims to do, and no more.
 - **The speed trap is a measurement, not a parameter.** The simulator knows a car's pace as one
   number per car-race and has no notion of where on the lap that pace comes from.
+
+---
+
+## P3 + P4 — Strategy agents and the central experiment — ✅ complete (2026-11-18)
+
+### Shipped
+
+- **`apex.agents.model`**: the single-car decision model, extracted from `params.json` exactly as
+  the simulator reads it. A test asserts lap times agree lap for lap with a simulated race.
+- **`apex.agents.dp`**: exact dynamic programming over (lap, compound, tyre age, two-compound flag,
+  flag state). Deterministic version: 14k states. With the fitted safety-car process folded into
+  the state: about 135k states, solved in about 50 ms. Checked against brute-force enumeration of
+  every one- and two-stop plan, and against Monte Carlo estimates of its own value.
+- **`apex.agents.mcts`**: UCT on the same model, with closed-loop nodes, transpositions, a
+  stint-aware default policy, and a control variate (below). Lands within 6–8 s of DP's value.
+- **`RaceSimulator.simulate`**: the race as a generator that pauses for one controlled car's
+  decision. `run()` is now that generator with nobody controlled; a test asserts a race stepped by
+  hand is the same race, lap for lap.
+- **`apex.rl`**: a Gymnasium environment over the full simulator (masked actions, circuit context
+  in the observation), a single-file PPO with the standard implementation details, and behaviour
+  cloning of DP with a critic pre-fitted to Monte Carlo returns.
+- **`apex.agents.experiment`** + `apex compete`: every strategy through the same seeded races, in
+  both worlds, with paired confidence intervals; `docs/strategy_report.md` is generated from them.
+- **CLI**: `apex plan`, `apex train`, `apex compete`; Makefile targets to match. CI now installs
+  the `rl` extra, using PyTorch's CPU index on Linux.
+- **270 tests**, up from 254.
+
+### What the experiment says
+
+See the README's P3/P4 section and `docs/strategy_report.md`. In short: exact DP is the best
+strategy measured and nothing learned beats it, which is the first half of the claim. Under the
+fitted stochasticity nothing beats the rule-based one-stop, including DP with safety cars in its
+state, so the second half ("RL earns its place under stochasticity") is not supported yet.
+
+### What broke
+
+- **The fitted tyre curves reward absurd stints.** The negative quadratic P1 flagged as selection
+  means a tyre gets *faster* past about forty laps, and the first DP solution ran sixty-lap stints.
+  Every planner and learner is now held to the 90th percentile of real 2022–24 stint lengths.
+- **MCTS rollouts charged a stint violation instead of the laps it skipped.** A rollout that
+  overran stopped there and was billed a 1,000 s penalty in place of ~2,000 s of racing, so
+  overrunning looked cheap. The first evaluator had the same bug and reported MCTS beating the
+  exact optimum by thirteen minutes. Both now bill the penalty *plus* the remaining laps.
+- **MCTS compared actions through noise they did not cause.** Safety-car laps add ±150 s to a
+  rollout regardless of the pit call. The search now scores a neutralised lap at a green lap's
+  cost, a control variate exact for this race because the flag process does not depend on actions.
+  That took the gap to DP from ~200 s to ~7 s.
+- **PPO from scratch learned never to stop.** Uniform initial logits ask for a stop three laps in
+  four, so the first lesson is "stopping is ruinous" and entropy collapses before stop *timing* is
+  explored. A stay-out prior on the initial logits did not fix it. Behaviour cloning plus PPO did
+  reach DP's level, which is why both are reported.
+- **The experiment was first run against half-trained checkpoints**, because training was still
+  writing its periodic saves. It now runs only after training exits.
+
+### Still assumed (not yet evidence)
+
+- **The clean-air model ignores traffic**, and that is where its predictions miss: 20–63 s a race,
+  most at Monaco. A planner that models the cars around it is the obvious next step.
+- **MCTS ran 4 races per circuit** against 20 for everything else, so its intervals are wide.
+- **One PPO seed per configuration.** Seed variance in RL is large; the from-scratch failure
+  reproduced across both worlds and two initialisations, but the BC + PPO numbers are one run.

@@ -33,3 +33,6 @@ web/.vite/
 .vscode/
 web/*.html
 data/tracks/
+
+# Training and experiment logs (the models and results they produce are committed)
+/models/*.log
