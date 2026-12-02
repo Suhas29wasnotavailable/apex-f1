@@ -15,7 +15,7 @@ jobs:
         with:
           enable-cache: true
       - name: Install (Python from .python-version, locked dependencies)
-        run: uv sync --frozen --group dev --extra data --extra fit
+        run: uv sync --frozen --group dev --extra data --extra fit --extra rl
       - name: Lint
         run: |
           uv run --frozen ruff check .

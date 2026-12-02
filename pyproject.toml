@@ -28,9 +28,21 @@ apex = "apex.cli:app"
 data = ["fastf1>=3.8.3"]
 fit = ["scipy>=1.14", "statsmodels>=0.14.4", "matplotlib>=3.9"]
 # P4 -- reinforcement learning
-rl = ["torch>=2.5", "gymnasium>=1.0", "stable-baselines3>=2.4", "mlflow>=2.19"]
+# PPO is written from scratch in apex/rl/ppo.py, so no RL framework is a dependency: the comparison
+# with dynamic programming should be between methods, not between one method and a library's defaults.
+rl = ["torch>=2.5", "gymnasium>=1.0"]
 # P5 -- serving
 api = ["fastapi>=0.115", "uvicorn[standard]>=0.34", "onnxruntime>=1.20", "websockets>=14.0"]
+
+# CI runs on Linux, where PyPI's default torch wheel bundles CUDA (~2 GB). The CPU build is all the
+# PPO agent needs, so Linux resolves torch from PyTorch's CPU index; macOS keeps PyPI's wheel.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [dependency-groups]
 dev = [
@@ -80,6 +92,8 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["PLR2004"]  # magic values are the point of a test
+# The RL commands import torch lazily, so the CLI and CI run without the `rl` extra installed.
+"apex/cli.py" = ["PLC0415"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"

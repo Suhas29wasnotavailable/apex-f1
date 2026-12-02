@@ -6,7 +6,7 @@
 UV ?= uv
 .DEFAULT_GOAL := help
 
-.PHONY: help setup lint format types test check clean ingest ingest-all laps calibrate race tracks replay publish validate
+.PHONY: help setup lint format types test check clean ingest ingest-all laps calibrate race tracks replay publish validate plan train compete
 
 help: ## Show available targets
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -17,7 +17,7 @@ setup: ## Create the Python 3.11 environment and install git hooks
 		echo "uv not found. Install it: curl -LsSf https://astral.sh/uv/install.sh | sh"; \
 		exit 1; }
 	# The tests import the ingestion and fitting code, so its extras are part of a dev setup.
-	$(UV) sync --group dev --extra data --extra fit
+	$(UV) sync --group dev --extra data --extra fit --extra rl
 	$(UV) run pre-commit install
 
 lint: ## Check style and import order
@@ -32,7 +32,7 @@ types: ## Type-check under mypy strict
 	$(UV) run mypy
 
 test: ## Run the test suite, excluding anything that needs the network
-	$(UV) run --extra data --extra fit pytest -m "not network"
+	$(UV) run --extra data --extra fit --extra rl pytest -m "not network"
 
 check: lint types test ## Everything CI runs
 
@@ -62,6 +62,17 @@ publish: ## Build the season replay and publish it to GitHub Pages
 
 validate: ## Measure the simulator against the held-out races and print the error
 	$(UV) run --extra data --extra fit apex validate --per-race
+
+plan: ## Solve one circuit's strategy exactly, with and without safety cars
+	$(UV) run --extra data --extra fit apex plan --circuit Monza --laps 53
+
+train: ## Train the PPO agents: from scratch in both worlds, and fine-tuned from cloned DP
+	$(UV) run --extra data --extra fit --extra rl apex train --world deterministic
+	$(UV) run --extra data --extra fit --extra rl apex train --world stochastic
+	$(UV) run --extra data --extra fit --extra rl apex train --world stochastic --init dp --steps 1000000 --learning-rate 1e-4 --entropy 0.003
+
+compete: ## Race every strategy through the same seeded races and write docs/strategy_report.md
+	$(UV) run --extra data --extra fit --extra rl apex compete
 
 clean: ## Remove caches and build artefacts, but never downloaded race data
 	rm -rf .pytest_cache .mypy_cache .ruff_cache .hypothesis htmlcov .coverage

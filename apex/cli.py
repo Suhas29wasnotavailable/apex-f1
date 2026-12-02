@@ -489,5 +489,152 @@ def validate(
         typer.echo("\n" + _table(report.free_frame()))
 
 
+# --------------------------------------------------------------------------- P3/P4: agents
+
+_HOLDOUT_CIRCUITS = 6
+"""Circuits the PPO policy never trains at, chosen by the configured seed."""
+
+
+def _strategy_setup() -> tuple[AppSettings, ParameterSet, dict[str, int], list[str], list[str]]:
+    from apex.agents.experiment import race_distances, split_circuits
+
+    settings = get_settings()
+    path = params_path(settings)
+    if not path.is_file():
+        typer.echo("No parameters fitted yet. Run `apex calibrate`.")
+        raise typer.Exit(code=1)
+    parameters = ParameterSet.read(path)
+    fitted = {entry.circuit for entry in parameters.baseline.circuits}
+    distances = {
+        circuit: laps
+        for circuit, laps in race_distances(settings.paths.processed / "laps").items()
+        if circuit in fitted
+    }
+    train_on, held_out = split_circuits(distances, holdout=_HOLDOUT_CIRCUITS, seed=settings.seed)
+    return settings, parameters, distances, train_on, held_out
+
+
+@app.command()
+def plan(
+    circuit: str = typer.Option(..., help="Circuit, as the parameter file names it."),
+    laps: int = typer.Option(..., help="Race distance."),
+) -> None:
+    """Solve one circuit's strategy exactly, with and without safety cars, and print the plans."""
+    from apex.agents.dp import solve
+    from apex.agents.model import RaceModel
+
+    settings = get_settings()
+    parameters = ParameterSet.read(params_path(settings))
+    scenario = from_grid(
+        parameters,
+        circuit=circuit,
+        season=2025,
+        total_laps=laps,
+        grid=["EGO", "R01"],
+        settings=settings,
+    )
+    for stochastic in (False, True):
+        policy = solve(RaceModel.for_scenario(parameters, scenario, stochastic=stochastic))
+        label = "with safety cars   " if stochastic else "without safety cars"
+        best = policy.best_start()
+        typer.echo(
+            f"{label}  expected {policy.expected_time():8.1f}s  plan {policy.plan().describe():<22}"
+            f"  best start {best} ({policy.expected_time(best):.1f}s)"
+        )
+
+
+@app.command()
+def train(
+    *,
+    world: str = typer.Option("stochastic", help="deterministic or stochastic."),
+    steps: int = typer.Option(1_500_000, help="Environment decisions to train for."),
+    seed: int = typer.Option(0, help="Seed for the learner (the races are seeded separately)."),
+    init: str = typer.Option("scratch", help="scratch, or dp to clone the DP policy first."),
+    learning_rate: float = typer.Option(3e-4, help="PPO learning rate."),
+    entropy: float = typer.Option(0.01, help="Entropy bonus."),
+) -> None:
+    """Train the PPO pit wall in the full simulator, at every circuit but the held-out ones."""
+    from apex.rl.bc import clone, collect
+    from apex.rl.env import DETERMINISTIC, STOCHASTIC, RaceEnv
+    from apex.rl.ppo import Policy, PPOConfig, save
+    from apex.rl.ppo import train as train_ppo
+
+    settings, parameters, distances, train_on, held_out = _strategy_setup()
+    chosen = {"deterministic": DETERMINISTIC, "stochastic": STOCHASTIC}[world]
+    typer.echo(f"Training in the {world} world at {len(train_on)} circuits; held out: {held_out}")
+    circuits = {c: distances[c] for c in train_on}
+    config = PPOConfig(
+        total_steps=steps, seed=seed, learning_rate=learning_rate, entropy_coef=entropy
+    )
+    name = f"ppo_{world}" if init == "scratch" else f"bc_ppo_{world}"
+    out = PROJECT_ROOT / "models" / f"{name}.pt"
+
+    def make(_: int) -> RaceEnv:
+        return RaceEnv(parameters, circuits, world=chosen, settings=settings)
+
+    start = None
+    if init == "dp":
+        env = make(0)
+        typer.echo("Collecting DP demonstrations...")
+        demos = collect(env, 3_000, seed=seed)
+        n_obs = env.observation_space.shape[0]  # type: ignore[index]
+        start = Policy(n_obs, env.n_actions, config.hidden)
+        agreement = clone(start, demos, log=typer.echo)
+        typer.echo(
+            f"Cloned DP from {len(demos.action):,} decisions; stop agreement {agreement:.3f}"
+        )
+        save(start, config, PROJECT_ROOT / "models" / f"bc_{world}.pt")
+    policy, history = train_ppo(make, config, log=typer.echo, checkpoint=out, init=start)
+    save(policy, config, out)
+    pl.DataFrame(history).write_csv(PROJECT_ROOT / "models" / f"{name}_history.csv")
+    typer.echo(f"Saved {out.relative_to(PROJECT_ROOT)}")
+
+
+@app.command()
+def compete(
+    episodes: int = typer.Option(20, help="Races per circuit per strategy."),
+    mcts_episodes: int = typer.Option(4, help="Races per circuit for MCTS, which plans every lap."),
+) -> None:
+    """Race every strategy through the same seeded races, in both worlds, and report the result."""
+    from apex.agents.experiment import run_experiment, standard_agents
+    from apex.agents.report import write_report
+    from apex.rl.env import DETERMINISTIC, STOCHASTIC
+    from apex.rl.ppo import load
+
+    settings, parameters, distances, _, held_out = _strategy_setup()
+    policies: dict[str, object] = {}
+    for world in ("deterministic", "stochastic"):
+        for stem, label in (("ppo", "PPO"), ("bc", "BC of DP"), ("bc_ppo", "BC + PPO")):
+            path = PROJECT_ROOT / "models" / f"{stem}_{world}.pt"
+            if path.is_file():
+                policies[f"{label}, trained {world}"] = load(path)
+    agents = standard_agents(policies)
+    mcts = next(name for name in agents if name.startswith("MCTS"))
+    outcomes = run_experiment(
+        parameters,
+        settings,
+        distances,
+        agents,
+        (DETERMINISTIC, STOCHASTIC),
+        episodes=episodes,
+        episodes_for={mcts: mcts_episodes},
+        log=typer.echo,
+    )
+    frame = pl.DataFrame([o.__dict__ for o in outcomes])
+    results = PROJECT_ROOT / "docs" / "results"
+    results.mkdir(parents=True, exist_ok=True)
+    # Parquet, not CSV: as CSV the race-by-race table is over the 512 KB file-size hook.
+    frame.write_parquet(results / "compete.parquet")
+    report = write_report(
+        outcomes,
+        parameters=parameters,
+        settings=settings,
+        distances=distances,
+        held_out=held_out,
+        path=PROJECT_ROOT / "docs" / "strategy_report.md",
+    )
+    typer.echo("\n" + report)
+
+
 if __name__ == "__main__":  # pragma: no cover
     app()

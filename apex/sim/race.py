@@ -38,7 +38,7 @@ only.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -53,7 +53,27 @@ from apex.sim.scenario import RaceScenario
 from apex.sim.strategy import CarView, PitCall, Strategy, TrackPhase
 from apex.sim.trace import LapRecord, RaceResult, RaceTrace, StintRecord, _TraceBuilder
 
-__all__ = ["RaceSimulator"]
+__all__ = ["Decision", "RaceSimulator"]
+
+
+@dataclass(frozen=True, slots=True)
+class Decision:
+    """What :meth:`RaceSimulator.simulate` hands out when the controlled car must decide.
+
+    Attributes:
+        view: Exactly the view a :class:`Strategy` would have been shown. Nothing more, so an agent
+            stepping the race by hand sees what a strategy object sees and no comparison between the
+            two can be won on information.
+        elapsed_s: The controlled car's cumulative race time at the start of this lap. Not part of
+            the view because a pit wall reasons in gaps, not in absolute time; it is here so that a
+            learner can be rewarded per lap without re-deriving its own lap times from the trace.
+        reference_lap_s: The scenario's reference lap, for the same purpose.
+    """
+
+    view: CarView
+    elapsed_s: float
+    reference_lap_s: float
+
 
 _REQUIRED_COMPOUNDS = 2
 """Distinct compounds a dry race must be run on under the sporting regulations."""
@@ -208,6 +228,35 @@ class RaceSimulator:
             KeyError: if a per-driver mapping omits a driver on the grid.
             ValueError: if a strategy asks for a compound that is not available.
         """
+        race = self.simulate(scenario, strategy, bundle, schedule=schedule)
+        try:
+            next(race)
+        except StopIteration as finished:
+            trace: RaceTrace = finished.value
+            return trace
+        raise AssertionError("a race with no controlled car never pauses")  # pragma: no cover
+
+    def simulate(
+        self,
+        scenario: RaceScenario,
+        strategy: Strategy | Mapping[str, Strategy],
+        bundle: SeedBundle,
+        *,
+        schedule: Mapping[int, TrackPhase] | None = None,
+        controlled: str | None = None,
+    ) -> Generator[Decision, PitCall | None, RaceTrace]:
+        """Simulate one race as a generator, pausing whenever the controlled car must decide.
+
+        :meth:`run` is this with nobody controlled. With ``controlled`` set, the race yields a
+        :class:`Decision` at the start of every lap and resumes with the call sent back -- which is
+        the inversion of control a reinforcement-learning environment needs, since a learner wants
+        to be asked for an action rather than be called by the simulator. Everything else is shared
+        code, so a race stepped by hand and a race run by a strategy object are the same race: the
+        same draws from the same streams in the same order, and the same legality rules applied to
+        whatever comes back.
+
+        The controlled car needs no entry in ``strategy`` when that is a mapping.
+        """
         pace = self._pace(scenario.circuit)
         overtaking = self.params.overtaking
         circuit = scenario.circuit
@@ -220,9 +269,13 @@ class RaceSimulator:
             else dict(strategy)
         )
         for entrant in scenario.entrants:
+            if entrant.driver == controlled:
+                continue
             if entrant.driver not in strategies:
                 raise KeyError(f"no strategy supplied for {entrant.driver!r}")
             strategies[entrant.driver].reset()
+        if controlled is not None and controlled not in {e.driver for e in scenario.entrants}:
+            raise KeyError(f"controlled driver {controlled!r} is not on the grid")
 
         flags = bundle.stream("safety_car")
         noise = bundle.stream("lap_noise")
@@ -267,9 +320,9 @@ class RaceSimulator:
                 for index, car in enumerate(order)
             }
 
-            calls = {
-                car.driver: self._resolve_call(
-                    strategies[car.driver],
+            calls: dict[str, PitCall | None] = {}
+            for car in order:
+                view = self._view(
                     car,
                     scenario=scenario,
                     lap=lap,
@@ -278,8 +331,15 @@ class RaceSimulator:
                     gap_ahead=gaps[car.driver],
                     gap_behind=gaps_behind(order, car),
                 )
-                for car in order
-            }
+                if car.driver == controlled:
+                    asked = yield Decision(
+                        view=view,
+                        elapsed_s=car.elapsed_s,
+                        reference_lap_s=scenario.anchor.reference_lap_s,
+                    )
+                else:
+                    asked = strategies[car.driver].decide(view)
+                calls[car.driver] = self._legalise(asked, car, view=view, scenario=scenario)
 
             progress = (lap - 1) / (scenario.total_laps - 1) if scenario.total_laps > 1 else 0.0
             # The opening lap is a standing start, and the exclusion rules deliberately kept it out
@@ -369,9 +429,16 @@ class RaceSimulator:
                 return kind, max(capped - 1, 0)
         return TrackPhase.GREEN, 0
 
-    def _resolve_call(
+    def _needs_second(self, car: _Car) -> bool:
+        simulation = self.settings.simulation
+        return (
+            simulation.require_two_compounds
+            and len(car.compounds_used) < _REQUIRED_COMPOUNDS
+            and len(simulation.compounds) > 1
+        )
+
+    def _view(
         self,
-        strategy: Strategy,
         car: _Car,
         *,
         scenario: RaceScenario,
@@ -380,25 +447,10 @@ class RaceSimulator:
         phase_remaining: int,
         gap_ahead: float | None,
         gap_behind: float | None,
-    ) -> PitCall | None:
-        """Ask a strategy for its call, then hold it to the rules.
-
-        A rejected call is treated as staying out rather than as an error, because an agent
-        exploring its action space proposes illegal stops constantly and a training run should not
-        die of it. The regulation that cannot be declined is the two-compound rule: a car still on
-        one
-        compound with one lap left is stopped whatever its strategy says, since the alternative is
-        producing a race result that would have been disqualified.
-        """
-        simulation = self.settings.simulation
-        available = simulation.compounds
-        needs_second = (
-            simulation.require_two_compounds
-            and len(car.compounds_used) < _REQUIRED_COMPOUNDS
-            and len(available) > 1
-        )
-
-        view = CarView(
+    ) -> CarView:
+        """What this car's pit wall can see at the start of this lap."""
+        available = self.settings.simulation.compounds
+        return CarView(
             driver=car.driver,
             lap=lap,
             total_laps=scenario.total_laps,
@@ -412,9 +464,24 @@ class RaceSimulator:
             phase_laps_remaining=phase_remaining,
             compounds_used=frozenset(car.compounds_used),
             available_compounds=available,
-            must_still_use_another_compound=needs_second,
+            must_still_use_another_compound=self._needs_second(car),
         )
-        call = strategy.decide(view)
+
+    def _legalise(
+        self, call: PitCall | None, car: _Car, *, view: CarView, scenario: RaceScenario
+    ) -> PitCall | None:
+        """Hold a requested call to the rules.
+
+        A rejected call is treated as staying out rather than as an error, because an agent
+        exploring its action space proposes illegal stops constantly and a training run should not
+        die of it. The regulation that cannot be declined is the two-compound rule: a car still on
+        one compound with one lap left is stopped whatever its strategy says, since the alternative
+        is producing a race result that would have been disqualified.
+        """
+        simulation = self.settings.simulation
+        available = simulation.compounds
+        needs_second = view.must_still_use_another_compound
+        lap = view.lap
 
         legal = (
             call is not None
