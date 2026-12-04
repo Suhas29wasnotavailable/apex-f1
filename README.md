@@ -268,6 +268,7 @@ that print "not implemented yet".
 | P2 | Simulator **and its validation against held-out races** | ✅ done |
 | P3 | Classical baselines: rule-based, dynamic programming, MCTS | ✅ done |
 | P4 | Custom PPO agent, and the deterministic-vs-stochastic experiment | ✅ done |
+| P4b | Traffic-aware planner: the one gap P4 measured (see PROGRESS.md) | next |
 | P5 | FastAPI + WebSocket serving layer | |
 | P6 | Frontend: track replay, strategy Gantt, counterfactual fork | replay done |
 | P7 | Ship: Docker Compose, deployed demo, model card, `LIMITATIONS.md` | |
