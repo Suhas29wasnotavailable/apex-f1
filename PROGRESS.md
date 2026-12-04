@@ -538,3 +538,26 @@ state, so the second half ("RL earns its place under stochasticity") is not supp
 - **MCTS ran 4 races per circuit** against 20 for everything else, so its intervals are wide.
 - **One PPO seed per configuration.** Seed variance in RL is large; the from-scratch failure
   reproduced across both worlds and two initialisations, but the BC + PPO numbers are one run.
+
+### Next — P4b, then P5
+
+The experiment points at one gap, not several. Every planner optimises a car in clean air, and the
+traffic table prices what that leaves out: 20 to 63 seconds a race, worst where overtaking is
+hardest. Under safety cars nothing beat the rule-based one-stop, and the likeliest reason is the
+same blind spot, because a stop that is cheap in time can still cost places in a queue.
+
+- **Model the cars around the controlled car.** Extend the decision state with the gap to the car
+  ahead and the car behind, discretised, and the per-circuit pass probability the simulator already
+  uses. DP stays exact on that model; the question becomes whether it closes the traffic cost.
+- **Re-run PPO against the traffic-aware DP**, seeded several times, with common random numbers
+  inside each update to cut the per-race noise that sank the from-scratch agent.
+- **Then P5**: serve the solved policies and the replay behind FastAPI, so the counterfactual fork
+  in P6 has something to call.
+
+### Open questions
+
+- **Is position or time the right objective?** Every agent minimises race time. A team scores
+  points by position, and the two disagree exactly in traffic.
+- **How much of the safety-car result is the clean-air model, and how much is the fitted hazard?**
+  With no circuit-level variation detectable in safety-car rates, every circuit sees the same
+  flags, which flattens the value of reacting to them.
